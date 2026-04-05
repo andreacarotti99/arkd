@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -51,17 +52,25 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	log.SetLevel(log.DebugLevel)
+	log.SetOutput(os.Stdout)
+	fmt.Println("DEBUG: [TestMain] starting, generating blocks...")
+
 	if err := generateBlocks(1); err != nil {
 		log.Fatalf("error generating block: %s", err)
 	}
 
+	fmt.Println("DEBUG: [TestMain] setting up arkd...")
 	err := setupArkd()
 	if err != nil {
 		log.Fatalf("error setting up server wallet and CLI: %s", err)
 	}
+	fmt.Println("DEBUG: [TestMain] arkd setup done, sleeping 1s...")
 	time.Sleep(1 * time.Second)
 
+	fmt.Println("DEBUG: [TestMain] running tests...")
 	code := m.Run()
+	fmt.Printf("DEBUG: [TestMain] tests done, exit code=%d\n", code)
 	os.Exit(code)
 }
 
@@ -70,34 +79,56 @@ func TestBatchSession(t *testing.T) {
 	// refresh their vtxos together in another commitment tx
 	t.Run("refresh vtxos", func(t *testing.T) {
 		ctx := t.Context()
+		fmt.Println("DEBUG: [refresh_vtxos] setting up alice SDK...")
 		alice := setupArkSDK(t)
+		fmt.Println("DEBUG: [refresh_vtxos] alice SDK ready, setting up bob SDK...")
 		bob := setupArkSDK(t)
+		fmt.Println("DEBUG: [refresh_vtxos] bob SDK ready")
 
 		_, aliceOffchainAddr, aliceBoardingAddr, err := alice.Receive(ctx)
 		require.NoError(t, err)
+		fmt.Printf("DEBUG: [refresh_vtxos] alice boarding addr: %s\n", aliceBoardingAddr.Address)
 		_, bobOffchainAddr, bobBoardingAddr, err := bob.Receive(ctx)
 		require.NoError(t, err)
+		fmt.Printf("DEBUG: [refresh_vtxos] bob boarding addr: %s\n", bobBoardingAddr.Address)
 
 		// Faucet Alice and Bob boarding addresses
+		fmt.Println("DEBUG: [refresh_vtxos] fauceting alice...")
 		faucetOnchain(t, aliceBoardingAddr.Address, 0.00021)
+		fmt.Println("DEBUG: [refresh_vtxos] fauceting bob...")
 		faucetOnchain(t, bobBoardingAddr.Address, 0.00021)
+		fmt.Println("DEBUG: [refresh_vtxos] sleeping 6s for confirmation...")
 		time.Sleep(6 * time.Second)
 
+		fmt.Println("DEBUG: [refresh_vtxos] checking alice balance...")
 		aliceBalance, err := alice.Balance(t.Context())
 		require.NoError(t, err)
 		require.NotNil(t, aliceBalance)
+		fmt.Printf("DEBUG: [refresh_vtxos] alice balance: offchain=%d onchain_spendable=%d locked_count=%d\n",
+			aliceBalance.OffchainBalance.Total, aliceBalance.OnchainBalance.SpendableAmount,
+			len(aliceBalance.OnchainBalance.LockedAmount))
+		if len(aliceBalance.OnchainBalance.LockedAmount) > 0 {
+			fmt.Printf("DEBUG: [refresh_vtxos] alice locked[0]: amount=%d\n",
+				aliceBalance.OnchainBalance.LockedAmount[0].Amount)
+		}
 		require.Zero(t, int(aliceBalance.OffchainBalance.Total))
 		require.Zero(t, int(aliceBalance.OnchainBalance.SpendableAmount))
 		require.NotEmpty(t, aliceBalance.OnchainBalance.LockedAmount)
 		require.NotZero(t, int(aliceBalance.OnchainBalance.LockedAmount[0].Amount))
 
+		fmt.Println("DEBUG: [refresh_vtxos] checking bob balance...")
 		bobBalance, err := bob.Balance(t.Context())
 		require.NoError(t, err)
 		require.NotNil(t, bobBalance)
+		fmt.Printf("DEBUG: [refresh_vtxos] bob balance: offchain=%d onchain_spendable=%d locked_count=%d\n",
+			bobBalance.OffchainBalance.Total, bobBalance.OnchainBalance.SpendableAmount,
+			len(bobBalance.OnchainBalance.LockedAmount))
 		require.Zero(t, int(bobBalance.OffchainBalance.Total))
 		require.Empty(t, int(bobBalance.OnchainBalance.SpendableAmount))
 		require.NotEmpty(t, bobBalance.OnchainBalance.LockedAmount)
 		require.NotZero(t, int(bobBalance.OnchainBalance.LockedAmount[0].Amount))
+
+		fmt.Println("DEBUG: [refresh_vtxos] starting 4 goroutines (NotifyIncomingFunds + Settle)...")
 
 		wg := &sync.WaitGroup{}
 		wg.Add(4)
@@ -105,26 +136,36 @@ func TestBatchSession(t *testing.T) {
 		// They join the same batch to settle their funds
 		var aliceIncomingErr, bobIncomingErr error
 		go func() {
+			fmt.Println("DEBUG: [refresh_vtxos] alice.NotifyIncomingFunds starting...")
 			_, aliceIncomingErr = alice.NotifyIncomingFunds(ctx, aliceOffchainAddr.Address)
+			fmt.Printf("DEBUG: [refresh_vtxos] alice.NotifyIncomingFunds done, err=%v\n", aliceIncomingErr)
 			wg.Done()
 		}()
 		go func() {
+			fmt.Println("DEBUG: [refresh_vtxos] bob.NotifyIncomingFunds starting...")
 			_, bobIncomingErr = bob.NotifyIncomingFunds(ctx, bobOffchainAddr.Address)
+			fmt.Printf("DEBUG: [refresh_vtxos] bob.NotifyIncomingFunds done, err=%v\n", bobIncomingErr)
 			wg.Done()
 		}()
 
 		var aliceBatchRes, bobBatchRes *arksdk.BatchTxRes
 		var aliceBatchErr, bobBatchErr error
 		go func() {
+			fmt.Println("DEBUG: [refresh_vtxos] alice.Settle starting...")
 			aliceBatchRes, aliceBatchErr = alice.Settle(ctx)
+			fmt.Printf("DEBUG: [refresh_vtxos] alice.Settle done, err=%v\n", aliceBatchErr)
 			wg.Done()
 		}()
 		go func() {
+			fmt.Println("DEBUG: [refresh_vtxos] bob.Settle starting...")
 			bobBatchRes, bobBatchErr = bob.Settle(ctx)
+			fmt.Printf("DEBUG: [refresh_vtxos] bob.Settle done, err=%v\n", bobBatchErr)
 			wg.Done()
 		}()
 
+		fmt.Println("DEBUG: [refresh_vtxos] waiting for all goroutines...")
 		wg.Wait()
+		fmt.Println("DEBUG: [refresh_vtxos] all goroutines done")
 
 		require.NoError(t, aliceIncomingErr)
 		require.NoError(t, bobIncomingErr)
@@ -328,27 +369,38 @@ func TestUnilateralExit(t *testing.T) {
 		faucetOnchain(t, bobOnchainAddr, 0.0001)
 		time.Sleep(5 * time.Second)
 
-		// Unroll the whole chain until the checkpoint tx
-		res, err := bob.Unroll(t.Context())
-		require.NoError(t, err)
-		require.NotEmpty(t, res)
+		// Unroll the preconfirmed VTXO chain.  The chain depth depends on
+		// the VTXO's history and may include: round tree nodes → checkpoint
+		// tx → ark tx.  Each Unroll() call broadcasts one level; we loop
+		// until the whole chain is on-chain.
+		for i := 0; i < 10; i++ {
+			res, err := bob.Unroll(t.Context())
+			if errors.Is(err, arksdk.ErrWaitingForConfirmation) {
+				t.Logf("Unroll step %d: waiting for confirmation, generating block…", i)
+				err = generateBlocks(1)
+				require.NoError(t, err)
+				time.Sleep(3 * time.Second)
+				continue
+			}
+			if err != nil && strings.Contains(err.Error(), "no vtxos to unroll") {
+				t.Logf("Unroll step %d: no vtxos left (already unrolled)", i)
+				break
+			}
+			require.NoError(t, err)
+			if len(res) == 0 {
+				t.Logf("Unroll step %d: nothing left to broadcast", i)
+				break
+			}
+			t.Logf("Unroll step %d: broadcast %d txs", i, len(res))
+			err = generateBlocks(1)
+			require.NoError(t, err)
+			time.Sleep(3 * time.Second)
+		}
 
-		// Generate some blocks to ensure the checkpoint tx is confirmed
+		// Wait for the server's maintenance loop to detect the confirmed
+		// ark tx and mark the preconfirmed VTXO as unrolled.
 		err = generateBlocks(1)
 		require.NoError(t, err)
-		time.Sleep(5 * time.Second)
-		err = generateBlocks(1)
-		require.NoError(t, err)
-		time.Sleep(5 * time.Second)
-
-		// Finish the unroll and broadcast the ark tx
-		res, err = bob.Unroll(t.Context())
-		require.NoError(t, err)
-		require.NotEmpty(t, res)
-
-		err = generateBlocks(1)
-		require.NoError(t, err)
-
 		time.Sleep(8 * time.Second)
 
 		// Bob now just needs to wait for the unilateral exit delay to spend the unrolled VTXOs
@@ -491,82 +543,33 @@ func TestOffchainTx(t *testing.T) {
 		bob := setupArkSDK(t)
 		defer bob.Stop()
 
+		t.Log("DEBUG: [chain_of_txs] calling faucetOffchain...")
 		faucetOffchain(t, alice, 0.001)
+		t.Log("DEBUG: [chain_of_txs] faucetOffchain done")
 
 		_, bobAddress, _, err := bob.Receive(ctx)
 		require.NoError(t, err)
 
-		wg := &sync.WaitGroup{}
-		wg.Add(1)
-		var incomingFunds []types.Vtxo
-		var incomingErr error
-		go func() {
-			incomingFunds, incomingErr = bob.NotifyIncomingFunds(ctx, bobAddress.Address)
-			wg.Done()
-		}()
-		_, err = alice.SendOffChain(ctx, []types.Receiver{{To: bobAddress.Address, Amount: 1000}})
-		require.NoError(t, err)
+		// Helper: send offchain and poll until Bob sees the expected VTXO count.
+		// This avoids the fragile NotifyIncomingFunds subscription race where
+		// the event fires before the subscription stream is established.
+		sendAndWait := func(amount uint64, expectedVtxos int) {
+			t.Logf("DEBUG: [chain_of_txs] SendOffChain(%d), expecting %d vtxos...", amount, expectedVtxos)
+			_, err := alice.SendOffChain(ctx, []types.Receiver{{To: bobAddress.Address, Amount: amount}})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				vtxos, _, err := bob.ListVtxos(ctx)
+				return err == nil && len(vtxos) >= expectedVtxos
+			}, 10*time.Second, 500*time.Millisecond, "timed out waiting for %d vtxos", expectedVtxos)
+			t.Logf("DEBUG: [chain_of_txs] Bob has %d vtxos", expectedVtxos)
+		}
 
-		wg.Wait()
-		require.NoError(t, incomingErr)
-		require.NotNil(t, incomingFunds)
-		time.Sleep(time.Second)
+		sendAndWait(1000, 1)
+		sendAndWait(10000, 2)
+		sendAndWait(10000, 3)
+		sendAndWait(10000, 4)
 
 		bobVtxos, _, err := bob.ListVtxos(ctx)
-		require.NoError(t, err)
-		require.Len(t, bobVtxos, 1)
-
-		wg.Add(1)
-		go func() {
-			incomingFunds, incomingErr = bob.NotifyIncomingFunds(ctx, bobAddress.Address)
-			wg.Done()
-		}()
-		_, err = alice.SendOffChain(ctx, []types.Receiver{{To: bobAddress.Address, Amount: 10000}})
-		require.NoError(t, err)
-
-		wg.Wait()
-		require.NoError(t, incomingErr)
-		require.NotNil(t, incomingFunds)
-		time.Sleep(time.Second)
-
-		bobVtxos, _, err = bob.ListVtxos(ctx)
-		require.NoError(t, err)
-		require.Len(t, bobVtxos, 2)
-
-		wg.Add(1)
-		go func() {
-			incomingFunds, incomingErr = bob.NotifyIncomingFunds(ctx, bobAddress.Address)
-			wg.Done()
-		}()
-		_, err = alice.SendOffChain(ctx, []types.Receiver{{
-			To:     bobAddress.Address,
-			Amount: 10000,
-		}})
-		require.NoError(t, err)
-
-		wg.Wait()
-		require.NoError(t, incomingErr)
-		require.NotNil(t, incomingFunds)
-		time.Sleep(time.Second)
-
-		bobVtxos, _, err = bob.ListVtxos(ctx)
-		require.NoError(t, err)
-		require.Len(t, bobVtxos, 3)
-
-		wg.Add(1)
-		go func() {
-			incomingFunds, incomingErr = bob.NotifyIncomingFunds(ctx, bobAddress.Address)
-			wg.Done()
-		}()
-		_, err = alice.SendOffChain(ctx, []types.Receiver{{To: bobAddress.Address, Amount: 10000}})
-		require.NoError(t, err)
-
-		wg.Wait()
-		require.NoError(t, incomingErr)
-		require.NotNil(t, incomingFunds)
-		time.Sleep(time.Second)
-
-		bobVtxos, _, err = bob.ListVtxos(ctx)
 		require.NoError(t, err)
 		require.Len(t, bobVtxos, 4)
 

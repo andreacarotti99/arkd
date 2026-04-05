@@ -262,6 +262,7 @@ func bumpAnchorTx(t *testing.T, parent *wire.MsgTx, explorerSvc explorer.Explore
 }
 
 func setupArkSDK(t *testing.T) arksdk.ArkClient {
+	fmt.Printf("DEBUG: [setupArkSDK] creating store and client for server=%s explorer=%s\n", serverUrl, explorerUrl)
 	appDataStore, err := store.NewStore(store.Config{
 		ConfigStoreType: types.InMemoryStore,
 	})
@@ -275,6 +276,7 @@ func setupArkSDK(t *testing.T) arksdk.ArkClient {
 
 	privkeyHex := hex.EncodeToString(privkey.Serialize())
 
+	fmt.Println("DEBUG: [setupArkSDK] calling Init (will call GetInfo over gRPC)...")
 	err = client.Init(t.Context(), arksdk.InitArgs{
 		WalletType:  arksdk.SingleKeyWallet,
 		ServerUrl:   serverUrl,
@@ -283,9 +285,11 @@ func setupArkSDK(t *testing.T) arksdk.ArkClient {
 		ExplorerURL: explorerUrl,
 	})
 	require.NoError(t, err)
+	fmt.Println("DEBUG: [setupArkSDK] Init succeeded, calling Unlock...")
 
 	err = client.Unlock(t.Context(), password)
 	require.NoError(t, err)
+	fmt.Println("DEBUG: [setupArkSDK] Unlock succeeded, SDK ready")
 
 	return client
 }
@@ -418,25 +422,33 @@ func faucetOnchain(t *testing.T, address string, amount float64) {
 }
 
 func faucetOffchain(t *testing.T, client arksdk.ArkClient, amount float64) types.Vtxo {
+	t.Logf("DEBUG: [faucetOffchain] starting, amount=%f", amount)
 	_, offchainAddr, _, err := client.Receive(t.Context())
 	require.NoError(t, err)
+	t.Logf("DEBUG: [faucetOffchain] Receive done, addr=%s", offchainAddr.Address)
 
 	note := generateNote(t, uint64(amount*1e8))
+	t.Logf("DEBUG: [faucetOffchain] generateNote done")
 
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
 	var incomingFunds []types.Vtxo
 	var incomingErr error
 	go func() {
+		t.Logf("DEBUG: [faucetOffchain] NotifyIncomingFunds starting...")
 		incomingFunds, incomingErr = client.NotifyIncomingFunds(t.Context(), offchainAddr.Address)
+		t.Logf("DEBUG: [faucetOffchain] NotifyIncomingFunds done, err=%v", incomingErr)
 		wg.Done()
 	}()
 
+	t.Logf("DEBUG: [faucetOffchain] calling RedeemNotes...")
 	txid, err := client.RedeemNotes(t.Context(), []string{note})
 	require.NoError(t, err)
 	require.NotEmpty(t, txid)
+	t.Logf("DEBUG: [faucetOffchain] RedeemNotes done, txid=%v", txid)
 
 	wg.Wait()
+	t.Logf("DEBUG: [faucetOffchain] wg.Wait() done")
 
 	require.NoError(t, incomingErr)
 	require.NotEmpty(t, incomingFunds)
